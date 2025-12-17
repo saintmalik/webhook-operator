@@ -1,0 +1,294 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: node-cleaner-template
+  namespace: microcore
+data:
+  job-template.yaml: |
+    apiVersion: batch/v1
+    kind: Job
+    spec:
+      template:
+        metadata:
+          namespace: microcore
+          labels:
+            app: node-cleaner
+        spec:
+          serviceAccountName: node-cleaner-sa
+          containers:
+          - name: node-cleaner
+            image: bitnamilegacy/kubectl:1.33.4
+            command: ["/bin/bash", "-c"]
+            args:
+            - |
+              set -e
+
+              # Function to convert memory to Ki
+              memory_to_ki() {
+                local value=$(echo $1 | sed 's/[^0-9.]//g')
+                local unit=$(echo $1 | sed 's/[0-9.]//g')
+                case $unit in
+                  Ki) echo ${value%.*} ;;
+                  Mi) echo $((${value%.*} * 1024)) ;;
+                  Gi) echo $((${value%.*} * 1024 * 1024)) ;;
+                  *) echo ${value%.*} ;;
+                esac
+              }
+
+              # Function to convert memory from Ki to Mi
+              ki_to_mi() {
+                  local value_ki=$1
+                  local value_mi=$(( value_ki / 1024 ))
+                  echo $value_mi
+              }
+
+              # Function to get resources of a node
+              get_node_resources() {
+                kubectl get node $1 -o json | jq -r '[(.status.allocatable.cpu // "0"), (.status.allocatable.memory // "0")] | @tsv' || echo "0 0Ki"
+              }
+
+              # Function to get total resources requested by pods
+              get_pod_resources() {
+                kubectl get pods --all-namespaces -o json | jq -r '.items | if . == null then [] else . end | .[] | .spec.containers[] | [(.resources.requests.cpu // "0"), (.resources.requests.memory // "0")] | @tsv' || echo "0 0Ki"
+              }
+
+              # Function to force delete a pod
+              force_delete_pod() {
+                local pod=$1
+                local namespace=$(echo $pod | cut -d'/' -f2)
+                local pod_name=$(echo $pod | cut -d'/' -f3)
+
+                echo "Force deleting pod $pod_name in namespace $namespace"
+
+                # Attempt to delete the pod forcefully
+                kubectl delete $pod --grace-period=0 --force --ignore-not-found
+
+                # Check if the pod still exists
+                for i in {1..6}; do
+                  if ! kubectl get $pod &> /dev/null; then
+                    echo "Pod $pod_name deleted successfully"
+                    return 0
+                  fi
+                  echo "Pod $pod_name still exists. Retrying deletion..."
+                  kubectl delete $pod --grace-period=0 --force --ignore-not-found
+                  sleep 5
+                done
+
+                echo "Warning: Pod $pod_name could not be deleted after multiple attempts"
+                return 1
+              }
+
+              # Get all nodes sorted by creation timestamp
+              all_nodes=($(kubectl get nodes --sort-by=.metadata.creationTimestamp -o name | cut -d'/' -f2))
+              oldest_node=${all_nodes[0]}
+
+              # Calculate required resources
+              required_cpu=0
+              required_memory=0
+              while read -r cpu memory; do
+                required_cpu=$((required_cpu + ${cpu%m}))
+                required_memory=$((required_memory + $(memory_to_ki $memory)))
+              done < <(get_pod_resources)
+              required_memory_mi=$(ki_to_mi $required_memory)
+
+              echo "Required resources: CPU $required_cpu, Memory $required_memory_mi Mi"
+
+              available_cpu=0
+              available_memory=0
+              nodes_to_keep=("$oldest_node")
+
+              # Iterate through nodes to find which ones to keep
+              for node in "${all_nodes[@]}"; do
+                read -r cpu memory <<< $(get_node_resources $node)
+                node_cpu=${cpu%m}
+                node_memory=$(memory_to_ki $memory)
+
+                if [ "$node" = "$oldest_node" ]; then
+                  available_cpu=$((available_cpu + node_cpu))
+                  available_memory=$((available_memory + node_memory))
+                  continue
+                fi
+
+                # Check if adding this node would exceed required resources by more than 20%
+                if [ $((available_cpu + node_cpu)) -gt $((required_cpu * 120 / 100)) ] && \
+                   [ $((available_memory + node_memory)) -gt $((required_memory * 120 / 100)) ]; then
+                  echo "Sufficient resources achieved. Not adding node $node."
+                  break
+                fi
+
+                nodes_to_keep+=("$node")
+                available_cpu=$((available_cpu + node_cpu))
+                available_memory=$((available_memory + node_memory))
+              done
+
+              echo "Nodes to keep: ${nodes_to_keep[*]}"
+              available_memory_mi=$(ki_to_mi $available_memory)
+              echo "Available resources: CPU $available_cpu, Memory $available_memory_mi Mi"
+
+              # Delete unnecessary nodes
+              for node in "${all_nodes[@]}"; do
+                if [[ ! " ${nodes_to_keep[*]} " =~ " ${node} " ]]; then
+                  echo "Preparing to delete node: $node"
+
+                  # Cordon the node
+                  kubectl cordon $node || echo "Warning: Failed to cordon node $node"
+
+                  # Get pods on the node
+                  node_pods=$(kubectl get pods --all-namespaces -o wide --field-selector spec.nodeName=$node -o name)
+
+                  # Force delete pods on the node
+                  for pod in $node_pods; do
+                    force_delete_pod $pod
+                  done
+
+                  # Remove finalizers from pods
+                  echo "Removing finalizers from pods on node $node"
+                  kubectl get pods --all-namespaces -o json --field-selector spec.nodeName=$node | \
+                    jq '.items[] | select(.metadata.finalizers != null) |
+                        "kubectl patch -n \(.metadata.namespace) pod/\(.metadata.name) -p \"{\\"metadata\\":{\\"finalizers\\":[]}}\""' | \
+                    xargs -r bash -c
+
+                  # Force drain the node
+                  echo "Force draining node $node"
+                  kubectl drain $node --ignore-daemonsets --delete-emptydir-data --force --grace-period=0 || echo "Warning: Failed to drain node $node"
+
+                  # Delete the node
+                  echo "Deleting node $node"
+                  kubectl delete node $node --force --grace-period=0 || echo "Warning: Failed to delete node $node"
+
+                  echo "Node $node deletion process completed."
+                fi
+              done
+
+              echo "Node cleanup completed."
+          restartPolicy: Never
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: node-webhook
+  namespace: microcore
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: node-webhook
+  template:
+    metadata:
+      labels:
+        app: node-webhook
+    spec:
+      serviceAccountName: node-webhook-sa
+      containers:
+      - name: node-webhook
+        image: YOUR DEPLOYED WEBHOOK OPERATOR IMAGE
+        ports:
+        - containerPort: 8443
+        volumeMounts:
+        - name: webhook-certs
+          mountPath: /certs
+          readOnly: true
+      volumes:
+      - name: webhook-certs
+        secret:
+          secretName: nodeclean-webhook-certs
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: node-webhook-svc
+  namespace: microcore
+spec:
+  selector:
+    app: node-webhook
+  ports:
+  - port: 443
+    targetPort: 8443
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: node-webhook-sa
+  namespace: microcore
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: node-webhook-role
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["list", "get"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["create", "get", "list", "watch", "delete"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: node-webhook-role-binding
+subjects:
+- kind: ServiceAccount
+  name: node-webhook-sa
+  namespace: microcore
+roleRef:
+  kind: ClusterRole
+  name: node-webhook-role
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: node-cleaner-sa
+  namespace: microcore
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: node-cleaner-role
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["list", "delete", "get"]
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["list", "get", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["list"]
+- apiGroups: ["apps"]
+  resources: ["daemonsets"]
+  verbs: ["get", "delete"]
+- apiGroups: [""]
+  resources: ["pods/eviction"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: node-cleaner-role-binding
+subjects:
+- kind: ServiceAccount
+  name: node-cleaner-sa
+  namespace: microcore
+roleRef:
+  kind: ClusterRole
+  name: node-cleaner-role
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: node-cleaner-vault-rolebinding
+  namespace: vault
+subjects:
+- kind: ServiceAccount
+  name: node-cleaner-sa
+  namespace: microcore
+roleRef:
+  kind: ClusterRole
+  name: node-cleaner-role
+  apiGroup: rbac.authorization.k8s.io
